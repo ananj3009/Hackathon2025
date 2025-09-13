@@ -1,4 +1,0 @@
-cluster_url,database,tables
-https://auroraprod.eastus.kusto.windows.net,WorkloadCertificationDB,
-https://auroraplatform.eastus.kusto.windows.net,PlatformDB,
-https://workloadreportprod.eastus.kusto.windows.net,WorkloadReport,

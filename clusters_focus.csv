@@ -1,4 +1,0 @@
-cluster_url,database,tables
-https://auroraprod.eastus.kusto.windows.net,WorkloadCertificationDB,WorkloadRunMetrics;TestBlockRunMetrics;OperationRunMetrics;TraceLogs;WorkloadDiscovery;WorkloadDiscovery2
-https://auroraplatform.eastus.kusto.windows.net,PlatformDB,PodWatcherSVCLogEvent;AuroraSVCLogEvent;AuroraRuns;TraceLogs;AppTraces;AzureDiagnostics;EvictionData_Surraj;EvictionData_Surraj_2
-https://workloadreportprod.eastus.kusto.windows.net,WorkloadReport,PerformanceMetric;WorkloadRun;ScenarioResult;TestBlockRunResult;TestBlockRunMetrics;WorkloadRunResult;TraceLogs
