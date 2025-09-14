@@ -22,7 +22,7 @@ KustoGPT solves this by acting as an intelligent agent that automates the entire
 
 <br/>
 
-<video src="KustoGPT.mp4" controls="controls">
+<video src="https://github.gatech.edu/ajha338/hack2025/blob/main/KustoGPT.mp4" controls="controls">
 </video>
 
 <br/>
