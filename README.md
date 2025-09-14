@@ -20,6 +20,19 @@ KustoGPT solves this by acting as an intelligent agent that automates the entire
 2.  **Retrieve:** Use the detected error message to perform a semantic search against a custom-built knowledge base of troubleshooting documents using **Azure AI Search**.
 3.  **Generate:** Feed the original error and the retrieved documentation to a powerful Large Language Model (**Azure OpenAI's GPT-4o**) to generate a clear, context-aware, and actionable solution.
 
+<br/>
+
+<video src="KustoGPT.mp4" controls="controls">
+</video>
+
+<br/>
+
+<br/>
+
+[![Download Presentation](https://img.shields.io/badge/Download-Presentation-orange)](./KustoGPT.pptx)
+
+<br/>
+
 This **Retrieval-Augmented Generation (RAG)** pipeline ensures that the AI's suggestions are not just generic, but are grounded in the specific documentation and best practices for our systems.
 
 ### Key Features
