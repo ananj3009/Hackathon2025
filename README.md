@@ -22,13 +22,6 @@ KustoGPT solves this by acting as an intelligent agent that automates the entire
 
 <br/>
 
-<video src="https://github.gatech.edu/ajha338/hack2025/blob/main/KustoGPT.mp4" controls="controls">
-</video>
-
-<br/>
-
-<br/>
-
 [![Download Presentation](https://img.shields.io/badge/Download-Presentation-orange)](./KustoGPT.pptx)
 
 <br/>
