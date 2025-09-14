@@ -18,33 +18,37 @@ from openai import AzureOpenAI
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 # ----INITIALIZE CLIENTS----
-try:
-    kusto_cluster_uri = os.environ["KUSTO_CLUSTER_URI"]
-    kusto_database = os.environ["KUSTO_DATABASE_NAME"]
-    credential = DefaultAzureCredential()
-    kcsb = KustoConnectionStringBuilder.with_azure_token_credential(kusto_cluster_uri, credential)
-    kusto_client = KustoClient(kcsb)
+# ----INITIALIZE CLIENTS----
+@st.cache_resource
+def initialize_clients():
+    try:
+        # Kusto
+        kusto_cluster_uri = os.environ["KUSTO_CLUSTER_URI"]
+        credential = DefaultAzureCredential()
+        kcsb = KustoConnectionStringBuilder.with_azure_token_credential(kusto_cluster_uri, credential)
+        kusto_client = KustoClient(kcsb)
 
-    search_endpoint = os.environ["AZURE_AI_SEARCH_ENDPOINT"]
-    search_key = os.environ["AZURE_AI_SEARCH_KEY"]
-    search_index_name = os.environ["AZURE_AI_SEARCH_INDEX_NAME"]
-    search_credential = AzureKeyCredential(search_key)
-    search_client = SearchClient(endpoint=search_endpoint, index_name=search_index_name, credential=search_credential)
+        # Azure AI Search
+        search_endpoint = os.environ["AZURE_AI_SEARCH_ENDPOINT"]
+        search_key = os.environ["AZURE_AI_SEARCH_KEY"]
+        search_index_name = os.environ["AZURE_AI_SEARCH_INDEX_NAME"]
+        search_credential = AzureKeyCredential(search_key)
+        search_client = SearchClient(endpoint=search_endpoint, index_name=search_index_name, credential=search_credential)
 
-    openai_client = AzureOpenAI(
-        api_key=os.environ["AZURE_OPENAI_KEY"],
-        azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
-        api_version="2023-07-01-preview"
-    )
-    openai_deployment_name = os.environ["AZURE_OPENAI_DEPLOYMENT_NAME"]
+        # Azure OpenAI
+        openai_client = AzureOpenAI(
+            api_key=os.environ["AZURE_OPENAI_KEY"],
+            azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
+            api_version="2024-02-01"
+        )
+        openai_deployment_name = os.environ["AZURE_OPENAI_DEPLOYMENT_NAME"]
+        
+        logging.info("Successfully initialized all external clients.")
+        return kusto_client, search_client, openai_client, openai_deployment_name
+    except KeyError as e:
+        st.error(f"FATAL: Missing a required setting in the .env file: {e}. Please check your configuration.")
+        return None, None, None, None
 
-    clients_initialized = True
-    logging.info("Successfully initialized all external clients.")
-except KeyError as e:
-    clients_initialized = False
-    logging.error(f"FATAL: Missing a required setting in the .env file: {e}")
-
-# ... (The rest of the file is exactly the same as before) ...
 KQL_AUDITOR_QUERY = """
 let specific_correlation_id = "{correlation_id}";
 let scenarioResultData = ScenarioResult | where WorkloadRunGuid == specific_correlation_id and Result == "Fail" | project Timestamp = PreciseTimeStamp, SourceTable = "ScenarioResult", LevelOrStatus = Result, Message = ErrorMessage;
@@ -55,15 +59,25 @@ union scenarioResultData, svcLogData, traceLogData, metricsData
 | top 1 by Timestamp desc
 | project FailureSource = SourceTable, ErrorMessage = Message
 """
-def get_failure_details_from_kusto(correlation_id: str) -> dict:
+def get_failure_details_from_kusto(kusto_client, kusto_database, correlation_id: str) -> dict:
+    """Queries Kusto to find the root cause error message for a given run."""
     query = KQL_AUDITOR_QUERY.format(correlation_id=correlation_id)
     try:
         response = kusto_client.execute(kusto_database, query)
-        if response.primary_results[0]:
-            row = response.primary_results[0][0]
-            return {"source": row["FailureSource"], "message": row["ErrorMessage"]}
+        result_table = response.primary_results[0]
+        
+        # Safely get the first row of the result table without causing an error if it's empty.
+        first_row = next(iter(result_table), None)
+
+        if first_row:
+            # If a row exists, it's a failure. Return the details.
+            return {"source": first_row["FailureSource"], "message": first_row["ErrorMessage"]}
+            
     except Exception as e:
-        logging.error(f"Kusto query failed: {e}")
+        # This will now only catch unexpected errors, not the harmless "empty table" case.
+        st.error(f"Kusto query failed with an unexpected error: {e}")
+    
+    # If no rows were found, it's a successful run. Return None.
     return None
 def get_context_from_knowledge_base(search_text: str) -> str:
     try:
@@ -74,16 +88,29 @@ def get_context_from_knowledge_base(search_text: str) -> str:
     except Exception as e:
         logging.error(f"Azure AI Search query failed: {e}")
     return "No relevant documentation found in the knowledge base."
-def generate_solution_with_openai(error_message: str, error_source: str, context: str) -> str:
+def generate_solution_with_openai(openai_client, openai_deployment_name, error_message: str, error_source: str, context: str) -> str:
     system_prompt = """
     You are an expert AI assistant for software engineers. Your task is to analyze a failure log and its related documentation to provide a clear, concise, and actionable solution.
     The failure occurred in a specific system component, which will be provided.
-    You must structure your response into three sections:
+    You must structure your response into three sections with markdown formatting:
     1.  **Diagnosis:** A brief, one-sentence explanation of what the error means in simple terms.
     2.  **Likely Cause:** A summary of the most probable reason for the failure, based on the documentation.
     3.  **Suggested Actions:** A numbered list of 2-3 concrete, step-by-step actions the engineer should take to resolve the issue.
     """
-    user_prompt = f"An operation failed.\n\nError Source System:\n{error_source}\n\nError Message:\n{error_message}\n\nRelevant Documentation:\n---\n{context}\n---"
+    user_prompt = f"""
+    An operation failed.
+    
+    Error Source System:
+    {error_source}
+
+    Error Message:
+    {error_message}
+
+    Relevant Documentation:
+    ---
+    {context}
+    ---
+    """
     try:
         response = openai_client.chat.completions.create(
             model=openai_deployment_name,
@@ -96,7 +123,7 @@ def generate_solution_with_openai(error_message: str, error_source: str, context
         )
         return response.choices[0].message.content.strip()
     except Exception as e:
-        logging.error(f"Azure OpenAI call failed: {e}")
+        st.error(f"Azure OpenAI call failed: {e}")
         return "Failed to generate a solution due to an AI service error."
 @app.route(route="DiagnoseRun")
 def DiagnoseRun(req: func.HttpRequest) -> func.HttpResponse:
