@@ -2,11 +2,10 @@ import streamlit as st
 import json
 import os
 import logging
+import pandas as pd
 
-# --- FINAL FIX: Manually load the .env file ---
 from dotenv import load_dotenv
 load_dotenv()
-# ---------------------------------------------
 
 from azure.kusto.data import KustoClient, KustoConnectionStringBuilder
 from azure.identity import DefaultAzureCredential
@@ -18,29 +17,27 @@ from openai import AzureOpenAI
 st.set_page_config(page_title="KustoGPT Log Auditor", layout="wide")
 st.title("🤖 KustoGPT: AI-Powered Log Auditor")
 
-# ----INITIALIZE CLIENTS----
-# This code runs once when the app starts up
+# ----HELPER FUNCTIONS & CLIENT INITIALIZATION----
+
 @st.cache_resource
 def initialize_clients():
+    """Initializes and returns all necessary Azure clients."""
     try:
-        # Kusto
         kusto_cluster_uri = os.environ["KUSTO_CLUSTER_URI"]
         credential = DefaultAzureCredential()
         kcsb = KustoConnectionStringBuilder.with_azure_token_credential(kusto_cluster_uri, credential)
         kusto_client = KustoClient(kcsb)
 
-        # Azure AI Search
         search_endpoint = os.environ["AZURE_AI_SEARCH_ENDPOINT"]
         search_key = os.environ["AZURE_AI_SEARCH_KEY"]
         search_index_name = os.environ["AZURE_AI_SEARCH_INDEX_NAME"]
         search_credential = AzureKeyCredential(search_key)
         search_client = SearchClient(endpoint=search_endpoint, index_name=search_index_name, credential=search_credential)
 
-        # Azure OpenAI
         openai_client = AzureOpenAI(
             api_key=os.environ["AZURE_OPENAI_KEY"],
             azure_endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
-            api_version="2023-07-01-preview"
+            api_version="2024-02-01"
         )
         openai_deployment_name = os.environ["AZURE_OPENAI_DEPLOYMENT_NAME"]
         
@@ -50,7 +47,6 @@ def initialize_clients():
         st.error(f"FATAL: Missing a required setting in the .env file: {e}. Please check your configuration.")
         return None, None, None, None
 
-# ----HELPER FUNCTIONS (Exactly the same as before)----
 KQL_AUDITOR_QUERY = """
 let specific_correlation_id = "{correlation_id}";
 let scenarioResultData = ScenarioResult | where WorkloadRunGuid == specific_correlation_id and Result == "Fail" | project Timestamp = PreciseTimeStamp, SourceTable = "ScenarioResult", LevelOrStatus = Result, Message = ErrorMessage;
@@ -61,25 +57,17 @@ union scenarioResultData, svcLogData, traceLogData, metricsData
 | top 1 by Timestamp desc
 | project FailureSource = SourceTable, ErrorMessage = Message
 """
+
 def get_failure_details_from_kusto(kusto_client, kusto_database, correlation_id: str) -> dict:
-    """Queries Kusto to find the root cause error message for a given run."""
     query = KQL_AUDITOR_QUERY.format(correlation_id=correlation_id)
     try:
         response = kusto_client.execute(kusto_database, query)
         result_table = response.primary_results[0]
-        
-        # Safely get the first row of the result table without causing an error if it's empty.
         first_row = next(iter(result_table), None)
-
         if first_row:
-            # If a row exists, it's a failure. Return the details.
             return {"source": first_row["FailureSource"], "message": first_row["ErrorMessage"]}
-            
     except Exception as e:
-        # This will now only catch unexpected errors, not the harmless "empty table" case.
         st.error(f"Kusto query failed with an unexpected error: {e}")
-    
-    # If no rows were found, it's a successful run. Return None.
     return None
 
 def get_context_from_knowledge_base(search_client, search_text: str) -> str:
@@ -130,12 +118,61 @@ def generate_solution_with_openai(openai_client, openai_deployment_name, error_m
         st.error(f"Azure OpenAI call failed: {e}")
         return "Failed to generate a solution due to an AI service error."
 
+def generate_kql_query(openai_client, openai_deployment_name, user_prompt: str, correlation_id: str) -> str:
+    system_prompt = f"""
+    You are an expert KQL query generator. Your task is to convert a user's natural language question into a valid KQL query.
+    
+    IMPORTANT RULES:
+    1.  The query MUST be scoped to a specific Correlation ID: `{correlation_id}`. Always include a `where CorrelationId == "{correlation_id}"` or `where WorkloadRunGuid == "{correlation_id}"` clause.
+    2.  **NEW SYNTAX RULE:** When using the `union` operator, each part of the union must be enclosed in parentheses. Example: `(Table1 | where ...) | union (Table2 | where ...)`
+    3.  **NEW COALESCE RULE:** When a user asks for "the time" of an event across multiple tables, you MUST first `project` the different timestamp columns (`PreciseTimeStamp`, `TIMESTAMP`) to a common name like `EventTime` inside each part of the union. Then, you can select that common column after the union. Example: `(TraceLogs | ... | project EventTime = PreciseTimeStamp, Message = LogMessage) | union (AuroraSVCLogEvent | ... | project EventTime = TIMESTAMP, Message = LogMessage) | project EventTime, Message`
+    4.  Always select only the most relevant columns. Avoid using `project *`.
+    5.  The final output MUST be only the KQL query text, with no extra explanations or markdown.
+
+    TABLE SCHEMAS:
+    - AuroraRuns(CorrelationId:string, Status:string, CreationTimestamp:datetime)
+    - ScenarioResult(WorkloadRunGuid:string, Result:string, ErrorMessage:string, PreciseTimeStamp:datetime)
+    - AuroraSVCLogEvent(CorrelationId:string, LogLevel:string, LogMessage:string, TIMESTAMP:datetime)
+    - TraceLogs(WorkloadRunGuid:string, LogLevel:string, LogMessage:string, PreciseTimeStamp:datetime)
+    - WorkloadCertificationMetrics(WorkloadRunGuid:string, MetricName:string, MetricValue:real, PreciseTimeStamp:datetime)
+    """
+    try:
+        response = openai_client.chat.completions.create(
+            model=openai_deployment_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            temperature=0.0,
+            max_tokens=500
+        )
+        kql_query = response.choices[0].message.content.strip()
+        if kql_query.startswith("```kql"): kql_query = kql_query[5:]
+        if kql_query.startswith("```"): kql_query = kql_query[3:]
+        if kql_query.endswith("```"): kql_query = kql_query[:-3]
+        return kql_query.strip()
+    except Exception as e:
+        st.error(f"Failed to generate KQL query: {e}")
+    return None
+
+def execute_kql_query(kusto_client, kusto_database, query: str) -> pd.DataFrame:
+    try:
+        response = kusto_client.execute(kusto_database, query)
+        df = pd.DataFrame(response.primary_results[0].to_dict()['data'])
+        return df
+    except Exception as e:
+        st.error(f"KQL query execution failed: {e}")
+    return None
+
+
 # ----MAIN APP LOGIC----
 kusto_client, search_client, openai_client, openai_deployment_name = initialize_clients()
 kusto_database = os.environ.get("KUSTO_DATABASE_NAME")
 
+if 'correlation_id' not in st.session_state:
+    st.session_state.correlation_id = ""
+
 if kusto_client:
-    # Get a list of sample failure IDs to populate the dropdown
     sample_failure_ids = [
         "0520d0f1-8682-4905-a575-0b3738d4408b",
         "13c99031-bd22-4254-ab13-ddc17ef6e35a",
@@ -144,38 +181,55 @@ if kusto_client:
         "08b4ec85-e434-407a-ab9f-53a61365c4b2"
     ]
     
+    st.header("1. Enter Correlation ID")
+
+    def update_text_from_sample():
+        st.session_state.correlation_id = st.session_state.sample_selector
+        
     col1, col2 = st.columns([3, 1])
     with col1:
-        correlation_id_input = st.text_input("Enter Correlation ID to diagnose:", "")
+        st.text_input("Enter Correlation ID to diagnose:", key="correlation_id")
     with col2:
-        selected_sample = st.selectbox("Or select a sample failure ID:", [""] + sample_failure_ids)
-
-    # Use the sample ID if one is selected
-    correlation_id = selected_sample if selected_sample else correlation_id_input
-
-    if st.button("Diagnose Run"):
-        if correlation_id:
-            with st.spinner("Auditing run... Contacting Kusto, AI Search, and OpenAI..."):
-                # 1. Audit the run in Kusto
-                failure_details = get_failure_details_from_kusto(kusto_client, kusto_database, correlation_id)
+        st.selectbox("Or select a sample failure ID:", [""] + sample_failure_ids, key="sample_selector", on_change=update_text_from_sample)
+    
+    st.write("---")
+    
+    st.header("2. Automated Failure Diagnosis")
+    if st.button("🤖 Diagnose Failure"):
+        if st.session_state.correlation_id:
+            with st.spinner("Auditing run..."):
+                failure_details = get_failure_details_from_kusto(kusto_client, kusto_database, st.session_state.correlation_id)
                 
                 if not failure_details:
-                    st.success(f"**Status: Success**")
-                    st.info(f"No failure signals were found for Correlation ID: {correlation_id}")
+                    st.success(f"**Status: Success** for ID: {st.session_state.correlation_id}")
                 else:
-                    st.error(f"**Status: Failure Detected**")
-                    st.write(f"**Error Source:** `{failure_details['source']}`")
-                    st.write(f"**Error Message:**")
+                    st.error(f"**Status: Failure Detected** for ID: {st.session_state.correlation_id}")
                     st.code(failure_details['message'], language="text")
-
-                    # 2. Retrieve context from Knowledge Base
                     context = get_context_from_knowledge_base(search_client, failure_details["message"])
-
-                    # 3. Generate solution with OpenAI
                     solution = generate_solution_with_openai(openai_client, openai_deployment_name, failure_details["message"], failure_details["source"], context)
-
-                    st.write("---")
-                    st.subheader("🤖 AI Generated Solution")
+                    st.subheader("AI Generated Solution")
                     st.markdown(solution)
         else:
-            st.warning("Please enter a Correlation ID.")
+            st.warning("Please enter or select a Correlation ID first.")
+    
+    st.write("---")
+
+    st.header("3. Interactive Query (Natural Language to KQL)")
+    user_question = st.text_input("Ask a question about the selected ID:", placeholder="e.g., what was the final status?")
+    if st.button("🔍 Generate & Run KQL"):
+        if st.session_state.correlation_id and user_question:
+            with st.spinner("Generating and running KQL..."):
+                generated_kql = generate_kql_query(openai_client, openai_deployment_name, user_question, st.session_state.correlation_id)
+                
+                if generated_kql:
+                    st.subheader("AI-Generated KQL Query")
+                    st.code(generated_kql, language="kql")
+                    results_df = execute_kql_query(kusto_client, kusto_database, generated_kql)
+                    if results_df is not None:
+                        st.subheader("Query Results")
+                        if results_df.empty:
+                            st.warning("Query ran successfully but returned no results.")
+                        else:
+                            st.dataframe(results_df)
+        else:
+            st.warning("Please provide a Correlation ID (in section 1) and ask a question.")
